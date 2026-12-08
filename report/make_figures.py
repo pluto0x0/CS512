@@ -30,7 +30,7 @@ plt.rcParams.update({
     "axes.edgecolor": "#bbbbbb", "axes.linewidth": 0.6, "xtick.color": INK2, "ytick.color": INK2,
     "axes.labelcolor": INK, "text.color": INK, "axes.spines.top": False, "axes.spines.right": False,
     "axes.grid": True, "axes.grid.axis": "y", "grid.color": "#e6e6e6", "grid.linewidth": 0.5,
-    "axes.axisbelow": True, "legend.frameon": False, "pdf.fonttype": 42,
+    "axes.axisbelow": True, "legend.frameon": False, "pdf.fonttype": 42, "savefig.bbox": "tight", "savefig.pad_inches": 0.03,
 })
 DOMS = ["Coding-GD", "Coding-AF", "Math-GD", "Math-AF", "Reason-GD", "Reason-AF"]
 
