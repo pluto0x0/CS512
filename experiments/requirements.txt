@@ -1,0 +1,12 @@
+numpy==2.4.6
+openai==3.65.0
+pandas==3.1.2
+python-dotenv==1.2.4
+scikit-learn==1.9.1
+scipy==1.17.1
+sentence-transformers==6.3.0
+tabulate==0.10.0
+tiktoken==0.14.0
+torch==2.6.0+cu124
+torch-geometric==2.8.1
+transformers==5.26.0

@@ -1,0 +1,669 @@
+\documentclass[sigconf,nonacm]{acmart}
+\settopmatter{printacmref=false,printfolios=true}
+\setcopyright{none}
+\renewcommand\footnotetextcopyrightpermission[1]{}
+
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{xcolor}
+
+\newcommand{\pmci}[1]{{\scriptsize$\pm$#1}}
+\newcommand{\dgboth}{\textsc{DirGNN}}
+
+\title{When Does Graph Structure Help Predict Multi-Agent Workflow Success?}
+\subtitle{A Leakage-Aware Study on FLORA-Bench \\ CS 512 Final Project Report (P12: Graph Learning with Multi-Agent Systems)}
+\author{Zifan Ying}
+\email{zifany4@illinois.edu}
+\affiliation{%
+  \institution{University of Illinois Urbana-Champaign}
+  \city{Urbana}
+  \state{Illinois}
+  \country{USA}
+}
+
+\begin{abstract}
+LLM-based multi-agent workflows can be written as directed graphs whose nodes are agents and whose edges carry
+information between them. Recent work trains graph neural networks (GNNs) on such graphs to predict, before any
+execution, whether a workflow will solve a task, and reports about 78\% accuracy on FLORA-Bench. We revisit this
+claim with a leakage-aware protocol and report two main findings. \emph{First, the official random split
+substantially overstates generalization.} Every test workflow and every test task also appears in training, up
+to 45\% of test rows are exact duplicates of training rows, and a non-neural lookup table on task and workflow ids
+reaches 0.756 accuracy, within 2.5 points of the GNNs (0.781). \emph{Second, a direction-aware GNN sees structure
+that text cannot.} In the G-Designer domains every graph shares its set of agents with other graphs (``twins''),
+so a model that encodes only the agents' prompts cannot tell them apart. On twin pairs, only our directed GNN ranks
+workflows above chance: within-task AUC 0.651 on Coding-GD versus at most 0.522 for a text-only MLP, GCN, GAT and a
+direction-blind GNN, better in all 10 folds. Under 10-fold grouped cross-validation, the same model improves
+unseen-workflow ROC-AUC over the text-only MLP by a consistent but modest $+0.022$ (49/60 paired wins; not
+significant after Holm correction). Unseen tasks remain the bottleneck: no model learns task--workflow interactions
+that transfer, a task-blind workflow prior is the best per-task selector, and a $k$NN task-difficulty estimate
+helps only where similar tasks are similarly hard. Predictors are also over-confident on new tasks; temperature
+scaling on a held-out fold is the main fix.
+\end{abstract}
+
+\keywords{multi-agent systems, graph neural networks, workflow performance prediction, data leakage, calibration}
+
+\begin{document}
+\maketitle
+
+%=====================================================================
+\section{Introduction}
+%=====================================================================
+Large language model (LLM) agents can split a problem into steps, exchange intermediate results, and check each
+other's answers. Systems such as G-Designer~\cite{zhang2025gdesigner} and AFlow~\cite{zhang2025aflow} search over
+the space of such \emph{agentic workflows}: which agents (roles or operators) to use and how they communicate.
+Evaluating a candidate workflow normally means running it, which costs many LLM calls per task. A cheap predictor
+that estimates, \emph{before execution}, how likely a workflow is to solve a task would make this search much
+cheaper. FLORA-Bench~\cite{zhang2025workflow} frames this as graph-level binary classification and reports that
+GNNs reach about 78\% accuracy.
+
+A workflow is naturally a directed graph: each node is an agent described by its system prompt, and an edge
+$u\!\to\!v$ means that $v$ reads $u$'s output. The question this project asks is the one raised in the proposal:
+\emph{does graph structure improve prediction beyond text features alone, especially on unfamiliar tasks or
+workflows?} Answering it requires an evaluation protocol in which ``unfamiliar'' really means unseen, and a way to
+isolate what the edges contribute beyond the agents themselves. Our two main results address exactly these two
+requirements.
+\begin{enumerate}
+  \item \textbf{The random split measures memorization (\S\ref{sec:random}).} The official split of FLORA-Bench
+        places every test workflow and every test task in the training set, and up to 45\% of test rows are exact
+        duplicates of training rows. An id lookup table and a model that ignores the workflow are both competitive
+        with GNNs. We therefore evaluate on unseen workflows and unseen tasks with 10-fold grouped cross-validation
+        and paired, variance-corrected tests.
+  \item \textbf{Only a direction-aware GNN separates workflows built from the same agents (\S\ref{sec:case}).}
+        G-Designer builds 155--1{,}026 graphs per domain from only 5--24 distinct agent multisets, so most graphs
+        have ``twins'' that text-only models cannot distinguish. Our directed GNN is the only model that ranks twins
+        above chance, and it needs the true edge direction to do so. The clearest interpretable signal is which
+        role produces the final answer.
+\end{enumerate}
+Two further results qualify these. On unseen workflows overall, the directed GNN beats a text-only MLP by a
+consistent but small margin, while GCN and GAT do not, and the gain disappears when the edges are removed or their
+orientation is scrambled (\S\ref{sec:wf}). On unseen tasks, neither larger encoders, ranking losses, nor feeding a
+$k$NN difficulty estimate into the GNN beats a simple workflow prior, and predictors become over-confident
+(\S\ref{sec:task}, \S\ref{sec:calib}).
+Several of the results are negative or not significant after multiple-testing correction. We report them as such,
+because knowing where graph learning does \emph{not} help is as useful for workflow search as knowing where it does.
+
+%=====================================================================
+\section{Problem Definition}\label{sec:problem}
+%=====================================================================
+\textbf{Task.} An instance is a triple $(q, G, y)$: a task (problem text) $q$, a workflow graph
+$G=(V,E)$ in which each node $v\in V$ carries the system prompt $x_v$ of one agent and $E$ is a set of directed
+edges, and a label $y\in\{0,1\}$ that records whether executing $G$ on $q$ (with \texttt{gpt-4o-mini}) succeeded.
+The goal is to estimate $p(y=1\mid q,G)$ without running $G$. Two uses matter: (i) global prediction quality
+(accuracy, ROC-AUC), and (ii) \emph{per-task selection}, i.e., ranking the candidate workflows of a task so that the
+top choice succeeds. Generalization is measured in three settings: to \emph{unseen workflows} (new graphs, known
+tasks), to \emph{unseen tasks} (new problems, known graphs) and \emph{across systems} (graphs from another workflow
+generator).
+
+\textbf{Agent multisets and twins.} We call the multiset $\{\!\{x_v : v\in V\}\!\}$ of node prompts the
+\emph{agent multiset} of $G$, and two graphs with the same agent multiset but different edge sets \emph{twins}.
+Any model that pools node embeddings without using $E$ (such as the text-only MLP below) gives twins identical
+representations, so twin pairs isolate exactly what the edges add.
+
+\textbf{Data.} We use the six main domains of FLORA-Bench (Hugging Face release, Apache-2.0): three task
+categories (Coding, Math, Reasoning) $\times$ two workflow generators (G-Designer ``GD'' and AFlow ``AF'').
+We deduplicate workflows by content (node texts and edge set) and tasks by text. Table~\ref{tab:data} summarizes
+the data. Two properties shape everything that follows. First, GD workflows reuse only 4--9 distinct role prompts,
+so they differ mostly in topology and in the multiset of roles; AF workflows use 25--53 distinct operator prompts.
+Second, the AF domains are small: 23--56 distinct graphs. The released data also differ from the paper's Table~1
+(e.g., Coding-GD has 1{,}026 graphs and 57 tasks instead of 739 and 233), and in Reason-AF, 30 workflow ids map to
+only 23 distinct graphs.
+
+\begin{table}[t]
+  \caption{FLORA-Bench domains after deduplication. ``Dup.'' is the share of test rows in the official random split
+  whose exact (workflow, task) pair also appears in training. In every domain, 100\% of test workflows and 100\% of
+  test tasks appear in training.}
+  \label{tab:data}
+  \small
+  \setlength{\tabcolsep}{3.2pt}
+  \begin{tabular}{lrrrrrr}
+    \toprule
+    Domain & Samples & Graphs & Tasks & Prompts & Pos. & Dup.\,\% \\
+    \midrule
+    Coding-GD & 30{,}683 & 1{,}026 & 57 & 5 & 0.62 & 0.3 \\
+    Coding-AF & 7{,}362 & 56 & 233 & 50 & 0.66 & \textbf{45.3} \\
+    Math-GD & 12{,}561 & 155 & 97 & 4 & 0.48 & 2.2 \\
+    Math-AF & 4{,}059 & 40 & 99 & 53 & 0.66 & 3.9 \\
+    Reason-GD & 453{,}600 & 189 & 2{,}400 & 9 & 0.61 & 0.0 \\
+    Reason-AF & 72{,}000 & 23 & 2{,}400 & 25 & 0.46 & \textbf{34.1} \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+%=====================================================================
+\section{Proposed Method}\label{sec:method}
+%=====================================================================
+Our method has three parts: a direction-aware GNN
+(\dgboth), a set of controlled ablations that remove or scramble the edges, and the leakage-free protocol of
+\S\ref{sec:setup}. All models share one design: a frozen sentence encoder embeds every node prompt and every task once (all 3{,}013
+unique strings are cached), a model maps the workflow to a vector, the projected task embedding is concatenated to
+it, and an MLP head outputs a logit.
+
+\textbf{Encoders.} The default encoder is \texttt{all-MiniLM-L6-v2}~\cite{reimers2019sbert,wang2020minilm}
+(384-d). To test whether representation quality limits generalization, we also use four larger local encoders:
+BGE-large-en-v1.5~\cite{xiao2023bge}, E5-large-v2~\cite{wang2022e5}, GTE-large~\cite{li2023gte} (all 1{,}024-d) and
+Qwen3-Embedding-0.6B~\cite{zhang2025qwen3emb}.
+
+\textbf{Baselines.}
+\emph{Memo} is logistic regression on one-hot task id and one-hot workflow id. An unseen id contributes nothing, so
+on unseen tasks it is a pure \emph{workflow prior} (how often each workflow succeeds on average), and on unseen
+workflows it is a pure task prior. \emph{Task-only MLP} ignores the workflow. \emph{Text-only MLP} embeds each node,
+passes it through a shared layer, and mean-pools, so it sees which agents are present but no edges.
+\emph{GCN} and \emph{GAT} use two PyTorch Geometric~\cite{fey2019pyg} layers on undirected edges with hidden size 512,
+residual connections and mean pooling, following the FLORA-Bench setup.
+
+\textbf{Directed GNN (\dgboth).} Each of two layers updates node states with separate weights for the node itself,
+its predecessors and its successors:
+\begin{equation}
+  \begin{split}
+  h_v \leftarrow h_v + \mathrm{ReLU}\Big(\mathrm{LN}\big(&W_s h_v + W_{\mathrm{in}}\,\bar h_{N^-(v)}
+        + W_{\mathrm{out}}\,\bar h_{N^+(v)}\big)\Big),
+  \end{split}
+\end{equation}
+where $\bar h_{N^-(v)}$ and $\bar h_{N^+(v)}$ are the mean states of the in-neighbours (predecessors) and out-neighbours (successors) of $v$, and LN is layer normalization. The graph readout
+concatenates mean and max pooling. An earlier version also added learned in-degree, out-degree and depth embeddings;
+these overfit (unseen-workflow AUC $-0.006$ on average, 13/18 losses) and were dropped. We also tried task-conditioned
+message passing with FiLM~\cite{perez2018film}; it did not help (AUC $0.789$ vs.\ $0.790$) and is not discussed further.
+
+\textbf{Edge ablations.} To separate the effect of the graph from the effect of direction, we keep \dgboth's layers,
+readout and head and change only the messages: predecessors only (\emph{fwd}); successors only (\emph{rev}); both
+with one tied weight, i.e., direction-blind (\emph{undir}); both with separate weights but each edge's orientation
+randomized once with $p=0.5$ (\emph{flip}); and no messages at all (\emph{noedge}).
+
+\textbf{Ranking losses.} For per-task selection we train with RankNet (\emph{pair}), LambdaRank (\emph{lambda}),
+ListNet top-one (\emph{list}) and BCE\,+\,ListNet. Each mini-batch holds 32 tasks with up to 32 candidate workflows
+each, and early stopping uses validation NDCG@5. A pointwise BCE model trained with this same sampler and
+stopping rule isolates the effect of the loss from that of the sampler.
+
+\textbf{Task-side $k$NN features (unseen tasks).} Built only from training tasks, with $k$ and a shrinkage weight
+chosen on the validation fold: \emph{difficulty} is the similarity-weighted pass rate of the $k$ nearest training
+tasks; \emph{affinity} is how much better than its average workflow $w$ did on those neighbours, shrunk towards $w$'s
+global rate. These are combined with the workflow prior (and optionally a GNN logit) by logistic regression fitted
+on the validation fold (\emph{late fusion}). In \emph{early fusion}, the standardized logit of the difficulty is
+instead appended to \dgboth's head input and trained end-to-end; training tasks receive a leave-one-out estimate,
+so they see the feature as a new task would.
+
+\textbf{Uncertainty.} \emph{Temperature scaling} (TS)~\cite{guo2017calibration} fits one temperature on the
+validation fold; \emph{deep ensembles} average the probabilities of 5 independently initialized members;
+\emph{MC dropout} keeps dropout ($p=0.2$) on at test time and averages 30 passes. Split conformal prediction uses
+the score $1-\hat p(y)$ with $\alpha=0.1$, calibrated on the validation fold.
+
+\textbf{Training.} AdamW (lr $5\!\times\!10^{-4}$, weight decay $5\!\times\!10^{-4}$), dropout 0.2, BCE loss, batch
+256 (1{,}024 when there are $\ge$50k training rows), early stopping on validation accuracy with patience 8. Epochs are
+capped at 120 mini-batches, which only affects Reason-GD. All models share these settings; we did not tune per model.
+
+%=====================================================================
+\section{Experimental Evaluation}\label{sec:exp}
+%=====================================================================
+\subsection{Setup}\label{sec:setup}
+\textbf{Splits.} \emph{Random} is the official split. \emph{Unseen workflows} (wf) splits the distinct graphs of
+each domain into 10 folds; fold $f$ is test, fold $f{+}1$ is validation, and the other 8 are training, so every
+workflow is tested once. \emph{Unseen tasks} (task) does the same over tasks. \emph{Cross-system} trains and
+validates on one generator (GD or AF) and tests on the other generator of the same category. Note that on the wf
+and task splits the validation fold is itself out of distribution with respect to the test fold (it contains other
+unseen workflows or tasks), which matters for calibration.
+
+\textbf{Metrics.} Accuracy and ROC-AUC; FLORA \emph{utility} (mean top-$k$ overlap between workflows ranked by mean
+predicted and by mean true success, as in the FLORA code) and the workflow-level Spearman $\rho_{\mathrm{wf}}$; per task,
+\emph{hit@1} (success of the top-scored candidate, with random-choice and oracle references), NDCG@5 and
+within-task AUC; for calibration, ECE (15 bins), Brier score, NLL, and the AUROC of predictive entropy for
+detecting errors.
+
+\textbf{Statistics.} We average the six domains within each fold and report the mean over the 10 folds. Every
+comparison is paired by (domain, fold), giving 60 pairs. Because training sets of different folds overlap, we use
+the corrected resampled $t$-test of Nadeau and Bengio~\cite{nadeau2003inference}, which inflates the variance by
+$(1/10 + n_{\mathrm{test}}/n_{\mathrm{train}})$ and is deliberately conservative. We also report the Wilcoxon
+signed-rank test over the 60 pairs, the number of pairs won, and a Holm correction within each table. Random-split
+numbers are means over 3 seeds. In total, the study used about 720 runs on one RTX 3060~Ti for the random-split
+study, about 4{,}500 runs on one RTX 5090 for the cross-validated study, and 120 further runs on the RTX 3060~Ti
+for the early-fusion experiment.
+
+
+\subsection{The random split rewards memorization}\label{sec:random}
+Our GCN reproduces the paper's random-split accuracy: 0.781 averaged over six domains (paper: 0.7812), with
+per-domain numbers close to those reported. Table~\ref{tab:random} puts this in context. A lookup table on task and
+workflow ids reaches 0.756 accuracy, and a task-only MLP that never sees the workflow reaches 0.710; on Coding-GD
+every model, including the task-only one, gets 0.837--0.838. GNNs beat the text-only MLP by about one accuracy point,
+almost entirely on the AF domains, where up to 45\% of test rows are duplicated in training.
+Figure~\ref{fig:splits} shows what happens when the test workflows or tasks are new: all models drop, the order
+changes, and on unseen tasks every model falls to AUC 0.63--0.65. \emph{The random split mainly measures task
+difficulty and workflow identity}; we therefore use the grouped splits for all further conclusions.
+
+\begin{table}[t]
+  \caption{Official random split, 6-domain average over 3 seeds.}
+  \label{tab:random}
+  \small
+  \begin{tabular}{lccc}
+    \toprule
+    Model & Accuracy & AUC & Utility \\
+    \midrule
+    Memo (id lookup, no text) & 0.756 & 0.814 & 0.704 \\
+    Task-only MLP (no workflow) & 0.710 & 0.737 & 0.600 \\
+    Text-only MLP & 0.768 & 0.830 & 0.694 \\
+    GCN & \textbf{0.781} & 0.840 & 0.701 \\
+    GAT & 0.780 & \textbf{0.843} & 0.708 \\
+    Directed GNN & 0.769 & 0.830 & \textbf{0.720} \\
+    \textit{FLORA-Bench paper (avg.\ of 5 GNNs)} & \textit{0.781} & -- & \textit{0.723} \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{figure}[t]
+  \centering
+  \Description{Grouped bar chart of ROC-AUC for four models on three splits; all models drop sharply on unseen tasks.}
+  \includegraphics[width=\linewidth]{figures/fig_splits.pdf}
+  \caption{ROC-AUC on the official random split and on the two grouped splits (6-domain average). On the random
+  split, an id lookup is nearly as good as the neural models. ``Directed GNN'' is the version with structural ids on the
+  random split and \dgboth\ on the grouped splits.}
+  \label{fig:splits}
+\end{figure}
+
+\subsection{Graph structure helps on unseen workflows}\label{sec:wf}
+Table~\ref{tab:wf} reports the unseen-workflow results under 10-fold grouped CV. \dgboth\ is the best model on every
+metric. Against the text-only MLP it gains $+0.022$ AUC (95\% CI $[+0.003,+0.041]$, corrected-$t$ $p=0.025$,
+Wilcoxon $p<0.001$, 49/60 wins) and $+0.019$ accuracy ($p=0.036$). After Holm correction over the metrics of this
+table the AUC gain has $p=0.10$, so the effect is consistent but small relative to fold-to-fold variance. Standard
+GCN ($+0.005$, $p=0.29$) and GAT ($+0.012$, $p=0.12$) are not significantly better than the MLP.
+Ranking metrics move in the same direction (workflow Spearman $+0.13$, hit@1 $+0.05$), but with wide CIs.
+
+\begin{table}[t]
+  \caption{Unseen workflows, 10-fold grouped CV, 6-domain average (mean $\pm$ 95\% CI half-width).}
+  \label{tab:wf}
+  \small
+  \setlength{\tabcolsep}{3pt}
+  \begin{tabular}{lccccc}
+    \toprule
+    Model & AUC & Acc. & $\rho_{\mathrm{wf}}$ & hit@1 & NDCG@5 \\
+    \midrule
+    Memo & 0.761\pmci{.027} & 0.707 & 0.31 & 0.578 & 0.751 \\
+    Task-only MLP & 0.754\pmci{.026} & 0.694 & 0.31 & 0.577 & 0.751 \\
+    Text-only MLP & 0.773\pmci{.027} & 0.720 & 0.42 & 0.597 & 0.769 \\
+    GCN & 0.777\pmci{.027} & 0.723 & 0.35 & 0.601 & 0.767 \\
+    GAT & 0.784\pmci{.028} & 0.731 & 0.38 & 0.614 & 0.773 \\
+    \dgboth & \textbf{0.795}\pmci{.030} & \textbf{0.739} & \textbf{0.55} & \textbf{0.646} & \textbf{0.800} \\
+    \midrule
+    \multicolumn{6}{l}{\emph{References for hit@1: random choice 0.563, oracle 0.875.}} \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{figure*}[t]
+  \centering
+  \Description{Left: per-domain bars of AUC gain with fold dots, all positive on average. Right: dot-and-interval plot of AUC gain versus the MLP for edge-ablation variants.}
+  \includegraphics[width=\textwidth]{figures/fig_wf.pdf}
+  \caption{Unseen workflows. (a) AUC gain of \dgboth\ over the text-only MLP per domain; bars are means and dots are
+  the 10 folds. The gain is positive in all six domains, individually significant on Coding-GD and Reason-GD, and
+  largest but noisiest on the small AF domains. (b) Gain over the MLP when only the message passing is changed
+  (blue), when the graph is removed or its orientation scrambled (red), and for GAT/GCN (gray). Error bars are 95\%
+  CIs from the corrected resampled $t$-test.}
+  \label{fig:wf}
+\end{figure*}
+
+\textbf{Where the gain comes from.} Figure~\ref{fig:wf}(a) shows that the gain is positive in all six domains. It is
+individually significant on the two large GD domains (Coding-GD $+0.017$, Reason-GD $+0.004$) and largest on the
+small AF domains (Coding-AF $+0.042$, Reason-AF $+0.054$), where a test fold contains only 2--6 graphs and the
+per-fold spread is large.
+
+\textbf{Is it the graph, or the direction?} Figure~\ref{fig:wf}(b) answers this with the edge ablation. Removing
+the edges while keeping depth, readout and parameter count (\emph{noedge}) brings the model back to MLP level
+($+0.001$), so the gain does not come from the extra layers or the mean\,$\|$\,max readout. Randomizing the edge
+orientations (\emph{flip}) is the only variant significantly worse than \dgboth\ after Holm correction
+($-0.026$ AUC, $p_{\mathrm{Holm}}=0.031$; $\rho_{\mathrm{wf}}$ drops from 0.55 to 0.34): a wrong direction is worse than
+no direction. However, the direction-blind \emph{undir} variant keeps most of the gain ($+0.017$ over the MLP);
+\dgboth\ beats it by only $+0.005$ AUC (43/60 wins, Wilcoxon $p=0.002$, not significant under the corrected
+$t$-test). This extra margin is concentrated in the GD domains, whose graphs differ mainly in topology
+(Coding-GD $+0.017$ AUC; Reason-GD $+0.23$ $\rho_{\mathrm{wf}}$). Using both directions beats either alone, and
+successor messages carry more signal than predecessor messages. We therefore phrase the finding as:
+\emph{on unseen workflows, message passing over the true workflow graph improves on text alone; treating the two
+edge directions separately adds a small, consistent extra gain, mostly on G-Designer workflows.} The data do not
+support the stronger claim that direction is the key ingredient.
+
+Why does \emph{undir} help when GCN does not, although both use undirected edges? The two differ in the residual
+self-weight with layer normalization and in the mean\,$\|$\,max readout. Since \emph{noedge} shows that the readout
+alone does not help, it is the combination of this update with real edges that matters.
+
+\textbf{Robustness to the encoder.} Replacing MiniLM by any of the four larger encoders does not improve unseen-workflow
+prediction (\dgboth\ AUC 0.779--0.794 vs.\ 0.795), but the advantage of \dgboth\ over the MLP holds with every
+encoder: $+0.021$ (MiniLM), $+0.022$ (BGE), $+0.015$ (E5), $+0.021$ (GTE) and $+0.019$ (Qwen3); with Qwen3 it is
+significant after Holm correction ($p_{\mathrm{Holm}}=0.015$).
+
+\subsection{Case study: what the GNN sees that text cannot}\label{sec:case}
+To see \emph{which} workflows \dgboth\ gets right and the MLP gets wrong, we re-read the unseen-workflow predictions,
+in which every workflow is tested exactly once. One property of the data explains much of the picture. In the GD
+domains, the 155--1{,}026 graphs are built from only 5--24 distinct \emph{multisets} of agents, so every GD graph has
+at least one ``twin'' with exactly the same agents and different edges. The text-only MLP mean-pools node
+embeddings, so twins look identical to it. In the AF domains, by contrast, almost no two graphs share their agents.
+
+\textbf{Twin graphs isolate the wiring.} For each test task we compare all (successful, failed) pairs of different
+workflows in the same test fold, and restrict to twin pairs. Figure~\ref{fig:twins} shows the within-task AUC on
+these pairs. The MLP and \emph{noedge} are at 0.5 by construction, and GCN, GAT, \emph{flip} and the
+direction-blind \emph{undir} stay at 0.49--0.53. Only \dgboth\ separates twins: 0.651 on Coding-GD and 0.542 on
+Reason-GD. It beats \emph{undir} in 10/10 folds on Coding-GD ($+0.135$, Wilcoxon $p=0.002$) and in 8/10 on
+Reason-GD ($+0.018$, $p=0.014$). This refines \S\ref{sec:wf}: undirected messages are enough to use \emph{which}
+agents are connected, but telling apart two wirings of the same agents requires the edge direction, i.e., who reads
+whose output. Math-GD is the exception: no model ranks its twins well ($\le 0.53$).
+
+\begin{figure}[t]
+  \centering
+  \Description{Bar chart of within-task AUC on twin graph pairs for six models in three G-Designer domains; only the directed GNN is clearly above 0.5, reaching 0.65 on Coding-GD.}
+  \includegraphics[width=\linewidth]{figures/fig_twins.pdf}
+  \caption{Within-task AUC on \emph{twin} pairs: workflows with exactly the same agents but different edges
+  (unseen-workflow split, G-Designer domains). Text-only models cannot separate twins (0.5 by construction); only the
+  direction-aware \dgboth\ does.}
+  \label{fig:twins}
+\end{figure}
+
+\textbf{What structure is used?} Simple graph statistics do not explain the within-twin differences in success.
+After removing task and multiset means, the number of edges, density, depth, number of sources or sinks and maximum
+degree all have $|\rho|\le0.13$ with the true effect, and only one is significant (fewer sources is slightly better on
+Coding-GD). Yet \dgboth's score tracks it at $\rho=0.31$ (Coding-GD), $0.23$ (Math-GD) and $0.53$ (Reason-GD), two to
+five times higher than \emph{undir}. The clearest interpretable part is \emph{which role produces the final output}.
+On Reason-GD, graphs that end in a single ``critic'' agent are the worst (Kruskal--Wallis $p<10^{-6}$ across sink
+roles), and \dgboth\ gives them its lowest scores (Spearman 0.65 between true and predicted group effects). On
+Coding-GD, graphs ending in a single test analyst are the best ($p=0.034$). Figure~\ref{fig:twinex} shows two Coding-GD twins
+with the same six agents that succeed on 45\% and 90\% of their tasks. In the weaker one, the programming expert,
+i.e., the agent that writes the code, is disconnected, and two agents end the workflow in parallel. In the stronger
+one, the programming expert feeds the others and everything converges into one final algorithm designer. The MLP scores the
+two almost identically; \dgboth\ ranks them correctly.
+
+\begin{figure}[t]
+  \centering
+  \Description{Two directed graphs with the same six agents. Left: the programming expert is isolated and the workflow ends in two parallel agents. Right: the programming expert feeds the others and all paths converge into one algorithm designer.}
+  \includegraphics[width=\linewidth]{figures/fig_twin_example.pdf}
+  \caption{Two Coding-GD twins (same agents, different edges; PE programming expert, PM project manager, TA test
+  analyst, BF bug fixer, AD algorithm designer). The text-only MLP sees identical inputs; \dgboth\ scores the right
+  graph higher, matching its higher success rate.}
+  \label{fig:twinex}
+\end{figure}
+
+\textbf{AF workflows.} Here the MLP can already tell graphs apart by their operator prompts, and the GNN's advantage
+shows up as more rows won than lost (Reason-AF 14.3\% vs.\ 6.3\%, 18/23 workflows with a net gain). The largest gains
+are on short pipelines in which the order of generic operators matters (e.g., generate $\to$ review $\to$ extract
+answer). With 23--56 graphs per domain, no single structural feature explains the gain.
+
+\subsection{Unseen tasks are the real bottleneck}\label{sec:task}
+On unseen tasks the picture is different (Figure~\ref{fig:tasks}). All task-aware models reach only AUC 0.64--0.66,
+and the task-blind workflow prior (memo) is the best per-task selector: hit@1 0.727 vs.\ 0.676 for \dgboth\
+($-0.055$, $p=0.020$; \dgboth\ wins only 4/60 pairs), with random choice at 0.573 and the oracle at 0.956. On
+Math-GD every task-aware model has AUC below 0.5, i.e., the learned task-difficulty signal even inverts on new
+MATH problems.
+
+\begin{figure}[t]
+  \centering
+  \Description{Two dot plots comparing methods on global AUC and per-task hit@1 for unseen tasks.}
+  \includegraphics[width=\linewidth]{figures/fig_tasks.pdf}
+  \caption{Unseen tasks, 10-fold grouped CV, 6-domain average. Dotted lines mark the workflow prior. Larger encoders
+  (GTE, Qwen3) move the GNN a little; adding a $k$NN difficulty estimate to the prior gives the best global AUC; no
+  method beats the prior's hit@1 by more than noise.}
+  \label{fig:tasks}
+\end{figure}
+
+\textbf{Encoders do not fix it.} With \dgboth, the four larger encoders raise global AUC by $+0.005$ to $+0.015$ and hit@1
+by $+0.01$ to $+0.02$ (none significant under the corrected test), and within-task AUC does not move
+(0.645--0.648). For the text-only MLP, two larger encoders even slightly \emph{hurt} within-task AUC
+(E5 $-0.015$, GTE $-0.012$). The bottleneck is therefore not the quality of the task representation, but the lack of
+task--workflow signal that transfers from training tasks to new ones.
+
+\textbf{Task difficulty is the transferable signal.} Adding the $k$NN difficulty estimate to the workflow prior
+raises global AUC from 0.632 to 0.669 ($+0.037$, 41/60 wins, Wilcoxon $p=0.007$, corrected-$t$ $p=0.078$), above
+every single model (best 0.664). Most of this comes from Coding-GD (AUC 0.51 $\to$ 0.69), where only 57 tasks
+exist and task difficulty dominates; there is a smaller gain on Reason-GD and none on Math-GD. Stacking a GNN on top
+gives the same 0.669, so the GNN adds nothing beyond prior and difficulty on new tasks. For per-task selection, the
+kNN affinity score alone is the only method at or above the prior (hit@1 0.734 vs.\ 0.727), well within noise.
+Combiners fitted by log-loss lose 0.01--0.03 hit@1, because they optimize global accuracy rather than within-task order.
+
+\textbf{Difficulty as an input instead of a combiner feature.} We also fed the $k$NN difficulty (MiniLM) directly
+into \dgboth's head and trained end-to-end (``early fusion''; training tasks get a leave-one-out estimate, so they see
+the feature as a new task would). Table~\ref{tab:early} compares this with late fusion of the same ingredients.
+Early fusion does not raise global AUC: $+0.002$ over the plain \dgboth\ (34/60) and $-0.002$ vs.\ late fusion, all
+n.s. What it does is \emph{preserve} the per-task order that late fusion damages: hit@1 is $+0.049$ over the late
+combiner (Wilcoxon $p=0.003$, corrected $t$ $p=0.047$, n.s.\ after Holm), because the late combiner lets the
+task-constant difficulty dominate (on Math-GD its hit@1 falls to 0.30). With the workflow prior on top, early fusion
+gives better-calibrated probabilities than the late three-way combiner (ECE $-0.020$, NLL $-0.058$; Wilcoxon
+$p=0.008$ and $0.024$, corrected $t$ n.s.), almost entirely on Coding-GD. Still, the cheapest option, prior plus
+difficulty without any GNN, has the best global AUC, and the prior alone the best hit@1.
+
+\begin{table}[t]
+  \caption{Unseen tasks: $k$NN difficulty (MiniLM) as a model input (early) vs.\ combined afterwards on the
+  validation fold (late). 6-domain average over 10 folds.}
+  \label{tab:early}
+  \small
+  \setlength{\tabcolsep}{3pt}
+  \begin{tabular}{lcccc}
+    \toprule
+    Model & AUC & ECE & NLL & hit@1 \\
+    \midrule
+    Memo (workflow prior) & 0.632 & \textbf{0.060} & 0.628 & \textbf{0.727} \\
+    \dgboth & 0.647 & 0.098 & 0.651 & 0.672 \\
+    \dgboth\ + difficulty, early & 0.649 & 0.099 & 0.648 & 0.699 \\
+    \dgboth\ + difficulty, late & 0.651 & 0.102 & 0.690 & 0.650 \\
+    \midrule
+    Prior + difficulty (no GNN) & \textbf{0.662} & 0.088 & 0.652 & 0.715 \\
+    Prior + \dgboth\ + difficulty, late & 0.661 & 0.096 & 0.684 & 0.711 \\
+    Prior + (\dgboth\ + difficulty, early) & 0.654 & 0.077 & \textbf{0.626} & 0.716 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\textbf{Why Coding-GD?} Three conditions hold only there. (i) Task difficulty dominates: the task id explains 51\% of
+the label variance and the workflow id 5\% (other domains: 12--25\% and 0--30\%), so the task-blind prior is at chance
+(AUC 0.506). (ii) Similar tasks have similar difficulty: a task's pass rate correlates $\rho=0.60$ with that of its five
+nearest neighbours in embedding space, versus $\le0.14$ elsewhere and $-0.09$ on Math-GD, where similar-looking problems
+are not similarly hard. (iii) There are only 57 tasks, about 6 per test fold, hence the wide fold spread. Early fusion
+adds nothing even there (AUC 0.690 vs.\ 0.696), although difficulty alone reaches 0.721. A plausible reason, which we did not
+test directly, is that each training task has about 540 rows, so the GNN can fit the difficulty of training tasks
+exactly from their embeddings and gives the leave-one-out feature little weight, even though it is the part that
+transfers.
+
+\textbf{Ranking losses do not beat pointwise training.} Table~\ref{tab:rank} compares losses for per-task ranking.
+On unseen workflows, the pointwise \dgboth\ already reaches hit@1 0.646; the best ranking variant, BCE\,+\,ListNet,
+ties it exactly (0.646, $p=0.98$). Ranking losses do help relative to pointwise BCE \emph{under the same list
+sampler} ($+0.015$ to $+0.025$ hit@1, Wilcoxon $p\approx0.01$), but that sampler itself costs about 0.025 hit@1, so
+the losses only recover what the protocol loses. For the weaker MLP, ListNet gives the largest gain ($+0.027$
+hit@1, Wilcoxon $p=0.024$, corrected $t$ n.s.), still well below \dgboth. On unseen tasks, ranking losses close about
+half of the gap between \dgboth\ and the prior, but none reaches it. Pure ranking losses are shift-invariant within
+a task, so global AUC falls to 0.58--0.61. Overall, \emph{the architecture matters more than the loss}: on
+unseen workflows, \dgboth\ beats the MLP and the task prior by $+0.05$ and $+0.07$ hit@1, while changing the loss
+moves hit@1 by at most $\pm0.03$.
+
+\begin{table}[t]
+  \caption{Per-task hit@1 with pointwise vs.\ ranking losses (6-domain average over 10 folds).}
+  \label{tab:rank}
+  \small
+  \setlength{\tabcolsep}{4pt}
+  \begin{tabular}{lcc}
+    \toprule
+    Model / loss & Unseen workflows & Unseen tasks \\
+    \midrule
+    Random choice / oracle & 0.563 / 0.875 & 0.573 / 0.956 \\
+    Memo (prior) & 0.578 & \textbf{0.727} \\
+    \midrule
+    MLP, pointwise & 0.597 & 0.697 \\
+    MLP + ListNet & 0.624 & 0.682 \\
+    \midrule
+    \dgboth, pointwise & \textbf{0.646} & 0.672 \\
+    \dgboth\ @BCE (list sampler) & 0.621 & -- \\
+    \dgboth\ + RankNet & 0.641 & 0.694 \\
+    \dgboth\ + LambdaRank & 0.636 & 0.693 \\
+    \dgboth\ + ListNet & 0.640 & 0.684 \\
+    \dgboth\ + BCE\,+\,ListNet & \textbf{0.646} & 0.697 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\textbf{Cross-system transfer fails.} Training on one generator and testing on the other (GD$\leftrightarrow$AF)
+gives AUC 0.565--0.570 for every model, and workflow ranking is at chance. GD and AF share no node prompts, so a
+graph whose nodes are encoded by their text does not generalize across workflow generators.
+
+\subsection{Calibration under distribution shift}\label{sec:calib}
+In distribution, all models are well calibrated (random split ECE $\approx 0.03$, conformal coverage 0.896 for a
+0.90 target). Under shift, calibration degrades (Figure~\ref{fig:calib}, Table~\ref{tab:calib}).
+
+\begin{figure}[t]
+  \centering
+  \Description{Grouped bar chart of ECE for five uncertainty methods on three shift types.}
+  \includegraphics[width=\linewidth]{figures/fig_calib.pdf}
+  \caption{ECE of \dgboth\ (MiniLM) under three kinds of shift. TS = temperature scaling fitted on the validation fold.}
+  \label{fig:calib}
+\end{figure}
+
+\begin{table}[t]
+  \caption{Uncertainty methods on unseen tasks (\dgboth, MiniLM; lower is better except err-AUROC). $T$ is the fitted temperature.}
+  \label{tab:calib}
+  \small
+  \setlength{\tabcolsep}{3.5pt}
+  \begin{tabular}{lccccc}
+    \toprule
+    Method & ECE & Brier & NLL & err-AUROC & $T$ \\
+    \midrule
+    Single model & 0.098 & 0.225 & 0.652 & 0.612 & -- \\
+    Single + TS & 0.079 & 0.219 & 0.626 & 0.612 & 2.9 \\
+    MC dropout & 0.097 & 0.225 & 0.652 & 0.613 & -- \\
+    5-member ensemble & 0.089 & 0.220 & 0.631 & \textbf{0.616} & -- \\
+    Ensemble + TS & \textbf{0.075} & \textbf{0.216} & \textbf{0.620} & \textbf{0.616} & 3.1 \\
+    \midrule
+    \textit{Memo + TS (reference)} & \textit{0.045} & \textit{0.219} & \textit{0.625} & \textit{0.593} & \textit{3.8} \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\textbf{Temperature scaling is the main lever on new tasks.} On unseen tasks the fitted temperature is about 3,
+meaning the model is strongly over-confident. TS on the (also out-of-distribution) validation fold reduces ECE from
+0.098 to 0.079 ($p_{\mathrm{Holm}}=0.04$, 38/60). The 5-member ensemble alone lowers NLL ($-0.020$,
+$p_{\mathrm{Holm}}=0.039$) but not ECE significantly ($0.098\to0.089$, $p_{\mathrm{Holm}}=0.58$). Ensemble\,+\,TS is
+the best combination (ECE 0.075, NLL 0.620, Brier 0.216), but its edge over single\,+\,TS is small ($-0.004$ ECE,
+n.s.; Brier better in 46/60 pairs).
+
+\textbf{MC dropout does nothing.} Its predictions stay within $\pm0.001$ ECE and NLL of the single model on both
+grouped splits. With dropout 0.2 and early-stopped models, the 30 stochastic passes barely disagree.
+
+\textbf{Other shifts.} On unseen workflows, the single model is already calibrated (ECE 0.049, $T\approx1.2$), and
+TS slightly hurts because the few validation workflows give a noisy temperature. Deep ensembles still lower Brier
+(49/60) and NLL (47/60) and add $+0.008$ AUC. Across generators, nothing brings ECE below about 0.12: the temperature
+fitted on the source system is $\approx 1$ and the ensemble improves NLL (0.84 vs.\ 0.97) but not ECE. Split
+conformal prediction under-covers in the same way: coverage is 0.85--0.87 on unseen workflows, 0.87--0.88 on unseen
+tasks and 0.78--0.79 across systems for a 0.90 target (3-seed random-split protocol), because the calibration data
+are not exchangeable with the test data. Interestingly, the task-blind prior is the best-calibrated predictor on new
+tasks (ECE 0.045 after TS), since its probabilities stay close to base rates, but it is also the weakest at flagging
+errors. Uncertainty-based error detection is weak overall (err-AUROC 0.54--0.71).
+
+\subsection{Cost}
+Embedding all 3{,}013 unique strings with MiniLM takes 23~s on a consumer GPU, and the API cost of the whole study was
+zero (all encoders ran locally). One training run takes 1--20~s on the small domains and 1--2~min on Reason-GD.
+\dgboth\ costs about the same as GCN/GAT and roughly 1.5--4$\times$ the MLP. Compared with executing a workflow, which needs
+several LLM calls per task, a prediction is essentially free.
+
+\subsection{Implications for workflow search}\label{sec:impl}
+If the goal is to choose among new candidate workflows for a
+known task distribution, a small residual message-passing GNN is worth using over a text-only model: it improves
+AUC, workflow ranking and hit@1, and the gain needs the real graph. This matters most when candidates are built
+from a fixed pool of roles, as in G-Designer, where text alone cannot distinguish them. If the goal is to pick a workflow for a
+\emph{new} task, the simplest option, the workflow's average success rate, is as good as anything we tried, and a
+$k$NN difficulty estimate is the cheapest way to improve global prediction. Reported probabilities on new tasks
+should be temperature-scaled on held-out tasks, and should not be trusted across workflow generators without some
+labelled target data.
+
+%=====================================================================
+\section{Related Work}
+%=====================================================================
+\textbf{Graphs of LLM agents.} G-Designer~\cite{zhang2025gdesigner} uses a GNN to generate task-dependent
+communication topologies over a fixed set of agent roles. AFlow~\cite{zhang2025aflow} searches over code-represented
+workflows built from operators with Monte Carlo tree search. Both produce the workflows studied here.
+Zhang et al.~\cite{zhang2025workflow} collect execution records of these workflows into FLORA-Bench and show that
+GNNs (GCN, GAT, and others) can predict workflow success; they report results on a random split.
+
+\textbf{Failure attribution.} Who\&When~\cite{zhang2025whowhen} provides annotated failure logs for multi-agent
+conversations, and AFANet~\cite{li2026afanet} shows that a lightweight GNN over the conversation graph can identify
+the failing agent. Our proposal listed failure attribution as a secondary direction; in the end we focused on
+pre-execution prediction (see \S\ref{sec:concl}).
+
+\textbf{Directed message passing.} Standard GCN~\cite{kipf2017gcn} and GAT~\cite{velickovic2018gat} layers treat
+edges as undirected. Dir-GNN~\cite{rossi2023dirgnn} shows that aggregating in-neighbours and out-neighbours with
+separate weights helps on heterophilic graphs. Our directed model follows the same idea, with a residual, layer-normalized update and a
+mean\,$\|$\,max readout; we show that on workflow graphs its benefit lies in separating graphs with identical node
+sets.
+
+\textbf{Ranking and uncertainty.} For per-task workflow selection we compare pointwise training with
+RankNet~\cite{burges2005ranknet}, LambdaRank~\cite{burges2006lambdarank} and ListNet~\cite{cao2007listnet}. For
+reliability we use temperature scaling~\cite{guo2017calibration}, deep ensembles~\cite{lakshminarayanan2017ensembles},
+MC dropout~\cite{gal2016dropout} and split conformal prediction~\cite{angelopoulos2021conformal}; Ovadia et
+al.~\cite{ovadia2019shift} found that ensembles are the most robust of these under dataset shift in vision and text
+benchmarks, and we test whether this holds here.
+
+%=====================================================================
+\section{Conclusion and Future Work}\label{sec:concl}
+%=====================================================================
+On FLORA-Bench, the official random split substantially overstates how well pre-execution predictors generalize:
+ids alone nearly match the GNNs. Under grouped cross-validation, the clearest evidence that graph structure matters
+comes from twin workflows, which use the same agents wired differently: text-only models cannot separate them, and
+only a direction-aware GNN does, consistently across folds. Averaged over all unseen workflows, the same GNN improves
+over text alone by a modest but consistent margin, robust across five encoders, and the gain disappears without the
+true edges. Unseen tasks remain the real bottleneck: neither larger encoders nor ranking losses help, and a
+workflow prior plus a $k$NN difficulty estimate is the strongest and cheapest approach. Finally, predictors become
+over-confident under shift; temperature scaling on held-out tasks is the most useful fix, deep ensembles add small
+gains, and MC dropout adds none.
+
+\textbf{Limitations.}
+(1) The AF domains contain only 23--56 graphs, so per-domain results there are noisy; many effects are significant
+under Wilcoxon but not under the conservative corrected $t$-test with Holm correction, and we report both.
+(2) Hyperparameters were shared across models, not tuned per model.
+(3) Only frozen encoders were tested; fine-tuning an encoder on the task text might capture task--workflow
+interactions that frozen embeddings miss.
+(4) Labels come from one LLM (\texttt{gpt-4o-mini}); we did not use the other-LLM folders of FLORA-Bench.
+(5) Duplicate (workflow, task) pairs with conflicting labels were kept as released; they cap achievable accuracy in
+Coding-AF and Reason-AF.
+(6) The utility metric follows the FLORA code (average top-$k$ overlap over all $k$); the paper does not state $k$, so
+absolute utilities are not directly comparable to the paper.
+(7) The failure-attribution direction from the proposal (Who\&When) was not pursued, because the workflow
+prediction study raised enough open questions to fill the project.
+
+\textbf{Future work.} Natural next steps are encoders fine-tuned on (task, workflow) pairs, using a few labelled tasks
+from a new domain to adapt both the prior and the temperature, and extending the leakage-aware protocol to failure
+attribution on conversation graphs.
+
+\bibliographystyle{ACM-Reference-Format}
+\bibliography{references}
+
+\appendix
+\section{Third-Party Code, Models, Data and Licenses}\label{app:licenses}
+All code in our repository was written for this project; no code from the FLORA-Bench repository was copied (the
+utility metric was re-implemented from its description in that code). Table~\ref{tab:licenses} lists what we used.
+The data and model licenses were read from their Hugging Face cards on 2026-12-08.
+
+\begin{table}[h]
+  \caption{Third-party software, models and data.}
+  \label{tab:licenses}
+  \small
+  \setlength{\tabcolsep}{3pt}
+  \begin{tabular}{lll}
+    \toprule
+    Item & Use & License \\
+    \midrule
+    FLORA-Bench data~\cite{zhang2025workflow} & all experiments & Apache-2.0 \\
+    PyTorch & models, training & BSD-3-Clause \\
+    PyTorch Geometric~\cite{fey2019pyg} & GCN/GAT layers, scatter & MIT \\
+    sentence-transformers & text encoders & Apache-2.0 \\
+    Hugging Face transformers & text encoders & Apache-2.0 \\
+    scikit-learn & baselines, metrics & BSD-3-Clause \\
+    NumPy, SciPy, pandas & data, statistics & BSD-3-Clause \\
+    NetworkX & graph statistics & BSD-3-Clause \\
+    Matplotlib & figures & PSF-based \\
+    \midrule
+    all-MiniLM-L6-v2 & default encoder & Apache-2.0 \\
+    BGE-large-en-v1.5 & encoder study & MIT \\
+    E5-large-v2 & encoder study & MIT \\
+    GTE-large & encoder study & MIT \\
+    Qwen3-Embedding-0.6B & encoder study & Apache-2.0 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\section{Reproducibility}\label{app:repro}
+Code, saved metrics and the scripts that produce every table and figure are available at
+\url{https://github.com/pluto0x0/CS512}. The pipeline is \texttt{experiments/src/s01\_prepare.py} (parsing,
+deduplication, leakage audit) $\to$ \texttt{s02\_embed.py} / \texttt{s09\_embed.py} (embeddings) $\to$ the run
+scripts \texttt{s03}, \texttt{s07}, \texttt{s10}, \texttt{s13} $\to$ the post-processing scripts \texttt{s04}--\texttt{s06},
+\texttt{s08}, \texttt{s11}, \texttt{s12}, \texttt{s14}; \texttt{experiments/RESULTS.md} records every number with its
+command, and \texttt{report/make\_figures.py} builds the figures from the saved metric files. Experiments ran on one
+RTX 3060~Ti (random split, early fusion) and one RTX 5090 (cross-validated study); no LLM API calls were made.
+
+\end{document}

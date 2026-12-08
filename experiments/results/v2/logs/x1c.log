@@ -1,0 +1,51 @@
+{"domain": "Reason-GD", "split": "wfcv", "model": "memo", "seed": 5, "epochs": 0, "train_s": 0.5, "n_train": 362400, "n_test": 45600, "n_test_wf": 19, "n_test_task": 2400, "acc": 0.7189473684210527, "utility": 0.5360497558427126, "ece": 0.010428409207884353, "nll": 0.5445299262192892, "auc": 0.7819581178879914, "n_rank_tasks": 2400, "hit1": 0.6195833333333334, "hit1_random": 0.6074342105263159, "hit1_oracle": 0.9933333333333333, "ndcg5": 0.6264340511283253, "task_auc": 0.5, "wf_rho": NaN}
+{"domain": "Reason-GD", "split": "wfcv", "model": "task_mlp", "seed": 5, "epochs": 22, "train_s": 11.0, "n_train": 362400, "n_test": 45600, "n_test_wf": 19, "n_test_task": 2400, "acc": 0.7148464912280702, "utility": 0.5360497558427126, "ece": 0.011537704096551547, "nll": 0.5507553815841675, "auc": 0.7757936722219427, "n_rank_tasks": 2400, "hit1": 0.6195833333333334, "hit1_random": 0.6074342105263159, "hit1_oracle": 0.9933333333333333, "ndcg5": 0.6264340511283253, "task_auc": 0.5, "wf_rho": NaN}
+{"domain": "Reason-GD", "split": "wfcv", "model": "mlp", "seed": 5, "epochs": 43, "train_s": 81.3, "n_train": 362400, "n_test": 45600, "n_test_wf": 19, "n_test_task": 2400, "acc": 0.7166008771929825, "utility": 0.554083694942828, "ece": 0.007452165030857959, "nll": 0.5466904044151306, "auc": 0.7789202163257573, "n_rank_tasks": 2400, "hit1": 0.64125, "hit1_random": 0.6074342105263159, "hit1_oracle": 0.9933333333333333, "ndcg5": 0.6386136682216895, "task_auc": 0.5300551452226038, "wf_rho": 0.28798112538395926}
+[W1207 15:26:24.135943779 CUDACachingAllocator.cpp:3934] memory allocation failed with OOM on device 0 while trying to allocate 528482304 bytes (free: 270860288, total: 33670758400).
+[W1207 15:26:24.139221736 CUDACachingAllocator.cpp:3934] memory allocation failed with OOM on device 0 while trying to allocate 528482304 bytes (free: 350552064, total: 33670758400).
+Traceback (most recent call last):
+  File "/workspace/exp/src/s07_run.py", line 62, in <module>
+    out, idx, ep = train_eval(data, split, m, seed)
+                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/workspace/exp/src/common.py", line 309, in train_eval
+    lv = predict(idx["val"])
+         ^^^^^^^^^^^^^^^^^^^
+  File "/venv/main/lib/python3.12/site-packages/torch/utils/_contextlib.py", line 124, in decorate_context
+    return func(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^
+  File "/workspace/exp/src/common.py", line 292, in predict
+    out.append(model(data, wf_all[b], task_all[b]))
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/venv/main/lib/python3.12/site-packages/torch/nn/modules/module.py", line 1783, in _wrapped_call_impl
+    return self._call_impl(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/venv/main/lib/python3.12/site-packages/torch/nn/modules/module.py", line 1794, in _call_impl
+    return forward_call(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/workspace/exp/src/common.py", line 173, in forward
+    h = self.drop(F.relu(conv(h, und))) + h
+                         ^^^^^^^^^^^^
+  File "/venv/main/lib/python3.12/site-packages/torch/nn/modules/module.py", line 1783, in _wrapped_call_impl
+    return self._call_impl(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/venv/main/lib/python3.12/site-packages/torch/nn/modules/module.py", line 1794, in _call_impl
+    return forward_call(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/venv/main/lib/python3.12/site-packages/torch_geometric/nn/conv/gcn_conv.py", line 263, in forward
+    out = self.propagate(edge_index, x=x, edge_weight=edge_weight)
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/tmp/torch_geometric.nn.conv.gcn_conv_GCNConv_propagate_kjwepd7g.py", line 183, in propagate
+    kwargs = self.collect(
+             ^^^^^^^^^^^^^
+  File "/tmp/torch_geometric.nn.conv.gcn_conv_GCNConv_propagate_kjwepd7g.py", line 96, in collect
+    x_j = self._index_select(x, edge_index_j)
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/venv/main/lib/python3.12/site-packages/torch_geometric/nn/conv/message_passing.py", line 267, in _index_select
+    return self._index_select_safe(src, index)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/venv/main/lib/python3.12/site-packages/torch_geometric/nn/conv/message_passing.py", line 290, in _index_select_safe
+    raise e
+  File "/venv/main/lib/python3.12/site-packages/torch_geometric/nn/conv/message_passing.py", line 271, in _index_select_safe
+    return src.index_select(self.node_dim, index)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 504.00 MiB. GPU 0 has a total capacity of 31.36 GiB of which 334.31 MiB is free. Process 5084 has 2.61 GiB memory in use. Process 5061 has 1.65 GiB memory in use. Process 5079 has 5.83 GiB memory in use. Process 6670 has 3.48 GiB memory in use. Process 6695 has 2.16 GiB memory in use. Process 6714 has 2.79 GiB memory in use. Process 7049 has 2.96 GiB memory in use. Process 7048 has 2.96 GiB memory in use. Process 7043 has 3.12 GiB memory in use. Including non-PyTorch memory, this process has 1.18 GiB memory in use. Process 7042 has 2.23 GiB memory in use. Of the allocated memory 424.76 MiB is allocated by PyTorch, and 43.24 MiB is reserved by PyTorch but unallocated. If reserved but unallocated memory is large try setting PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True to avoid fragmentation.  See documentation for Memory Management  (https://docs.pytorch.org/docs/stable/notes/cuda.html#optimizing-memory-usage-with-pytorch-cuda-alloc-conf)

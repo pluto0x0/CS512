@@ -1,0 +1,34 @@
+# secrets
+.env
+*.env
+.env.*
+
+# local environments and caches
+.venv/
+__pycache__/
+*.pyc
+
+# data and large derived files (regenerate with experiments/src, see README)
+experiments/data/
+experiments/cache/
+experiments/results/preds/
+experiments/results/v2/preds/
+experiments/results/v3/preds/
+experiments/results/v4/preds/
+
+# LaTeX build files (main.pdf is kept)
+report/*.aux
+report/*.log
+report/*.out
+report/*.blg
+report/*.bbl
+report/*.synctex.gz
+report/*.fls
+report/*.fdb_latexmk
+
+# course materials and scratch, not part of the code
+CS_512_Proposal.pdf
+f2026-candidate-project-ideas.pdf
+CS 512.zip
+overleaf/
+tmp/
